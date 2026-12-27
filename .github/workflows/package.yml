@@ -371,7 +371,6 @@ jobs:
             --unixnu ../UniXNU \
             --device . \
             --partition-bytes "$PARTITION_BYTES" \
-            --raw \
             --output ../unixnu-root.img
           python3 - <<'PY'
           import hashlib
