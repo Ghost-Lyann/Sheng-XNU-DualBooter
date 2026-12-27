@@ -1,0 +1,34 @@
+name: runner-probe
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner_label:
+        description: "GitHub-hosted macOS runner label to probe"
+        required: true
+        type: choice
+        options:
+          - macos-15
+          - macos-15-intel
+          - macos-26-intel
+          - macos-14
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ${{ inputs.runner_label }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Inspect macOS runner and Xcode
+        run: |
+          uname -a
+          sw_vers
+          arch
+          xcodebuild -version || true
+          xcrun --sdk iphoneos --show-sdk-version || true
+          ls -1 /Applications | grep -i xcode || true
+          brew --prefix || true
+          command -v dtc || true
