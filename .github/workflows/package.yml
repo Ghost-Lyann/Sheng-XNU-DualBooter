@@ -2,6 +2,8 @@ name: package-dualboot
 # Adapted from UniXNU/UniXNU-sheng .github/workflows/package.yml
 # (2026-12-23 main, commit 7ef60815836d540da312697b89712956094d2a77) with a
 # user-selected macOS unixnu partition size and DualBooter combined images.
+# This migration branch pins the upstream device source to the v1.0.0 release
+# and also produces the decompressed macOS root image as a compressed artifact.
 # macos_partition_gib must be an integer >= 64 GiB; default is 128 GiB.
 
 # scripts/package.sh of this repository on a macOS runner, with UniXNU, NativeMetal
@@ -27,6 +29,10 @@ on:
         type: choice
         options: ["all", "8gb", "12gb", "16gb"]
         default: "all"
+      device_ref:
+        description: "UniXNU-sheng tag or commit to build (official v1.0.0 by default)"
+        type: string
+        default: "v1.0.0"
       unixnu_ref:
         description: "UniXNU core ref (empty: match this branch if it exists on UniXNU/UniXNU, else main)"
         type: string
@@ -130,11 +136,11 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@v4
-      - name: Check out latest UniXNU-sheng
+      - name: Check out selected UniXNU-sheng release
         uses: actions/checkout@v4
         with:
           repository: UniXNU/UniXNU-sheng
-          ref: main
+          ref: ${{ inputs.device_ref }}
           path: device
           submodules: recursive
       - uses: actions/checkout@v4
@@ -337,6 +343,47 @@ jobs:
           fi
           scripts/package.sh "${args[@]}"
 
+      - name: build macOS root image
+        if: inputs.os == 'macos' && steps.refs.outputs.uses_seed == 'true'
+        working-directory: device
+        env:
+          PARTITION_GIB: ${{ steps.dualpatches.outputs.partition_gib }}
+        run: |
+          set -euo pipefail
+          python3 ../tools/make_unixnu_root.py \
+            --unixnu ../UniXNU \
+            --device . \
+            --partition-gib "$PARTITION_GIB" \
+            --raw \
+            --output ../unixnu-root.img
+          python3 - <<'PY'
+          import hashlib
+          import pathlib
+          image = pathlib.Path('../unixnu-root.img')
+          digest = hashlib.sha256()
+          with image.open('rb') as stream:
+              for chunk in iter(lambda: stream.read(8 * 1024 * 1024), b''):
+                  digest.update(chunk)
+          pathlib.Path('../unixnu-root.img.sha256').write_text(
+              f'{digest.hexdigest()}  {image.name}\n', encoding='ascii')
+          print(image.name, image.stat().st_size, digest.hexdigest())
+          PY
+          zstd -T0 -6 --long=27 --no-progress -f \
+            ../unixnu-root.img -o ../unixnu-root.img.zst
+          rm -f ../unixnu-root.img
+          ls -lh ../unixnu-root.img.zst ../unixnu-root.img.sha256
+
+      - name: macOS root image
+        if: inputs.os == 'macos' && steps.refs.outputs.uses_seed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: root-macos-16k
+          retention-days: 3
+          if-no-files-found: error
+          path: |
+            unixnu-root.img.zst
+            unixnu-root.img.sha256
+
       - uses: actions/cache/save@v4
         if: always() && steps.refs.outputs.uses_seed == 'true' && steps.data-cache.outputs.cache-hit != 'true' && hashFiles(format('{0}/runtime/data.dbr', steps.refs.outputs.work_dir)) != ''
         with:
@@ -350,7 +397,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: installation-seed-${{ inputs.os }}-${{ steps.refs.outputs.effective_page }}
-          retention-days: 1
+          retention-days: 3
           path: |
             ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
             ${{ steps.refs.outputs.work_dir }}/runtime/inputs.json
@@ -359,7 +406,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: images-${{ inputs.os }}-${{ steps.refs.outputs.effective_page }}${{ inputs.ram == 'all' && '' || format('-{0}', inputs.ram) }}
-          retention-days: 1
+          retention-days: 3
           if-no-files-found: error
           path: |
             ${{ steps.refs.outputs.work_dir }}/boot/boot*.img
@@ -391,6 +438,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: dualboot-images-${{ inputs.os }}-${{ steps.refs.outputs.effective_page }}${{ inputs.ram == 'all' && '' || format('-{0}', inputs.ram) }}
-          retention-days: 1
+          retention-days: 3
           if-no-files-found: error
           path: dualboot-images/
