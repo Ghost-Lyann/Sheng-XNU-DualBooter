@@ -1,10 +1,10 @@
 name: package-dualboot
 # Adapted from UniXNU/UniXNU-sheng .github/workflows/package.yml
 # (2026-12-23 main, commit 7ef60815836d540da312697b89712956094d2a77) with a
-# user-selected macOS unixnu partition size and DualBooter combined images.
+# verified existing macOS unixnu GPT geometry and DualBooter combined images.
 # This migration branch pins the upstream device source to the v1.0.0 release
 # and also produces the decompressed macOS root image as a compressed artifact.
-# macos_partition_gib must be an integer >= 64 GiB; default is 128 GiB.
+# The LBA range and byte size must match the verified on-device GPT partition.
 
 # scripts/package.sh of this repository on a macOS runner, with UniXNU, NativeMetal
 # and uefi-sheng checkouts beside it. Works zero-config on forks: uses public default
@@ -42,14 +42,24 @@ on:
         type: boolean
         default: true
       data_size_gib:
-        description: "Optional Data seed size in GiB (empty: derived as macOS partition size minus 20 GiB)"
+        description: "Data seed size in GiB (default 210, the official macOS 27.3 profile size)"
         type: string
-        default: ""
-      macos_partition_gib:
-        description: "REQUIRED: GPT partition size in GiB reserved for macOS 'unixnu' (integer >= 64; default 128; must match the partition created on the device)"
+        default: "210"
+      partition_first_lba:
+        description: "REQUIRED: first LBA of the existing unixnu partition from the verified GPT"
         required: true
         type: string
-        default: "128"
+        default: "14814208"
+      partition_last_lba:
+        description: "REQUIRED: last LBA of the existing unixnu partition from the verified GPT"
+        required: true
+        type: string
+        default: "128584698"
+      partition_bytes:
+        description: "REQUIRED: exact byte size of the existing unixnu partition"
+        required: true
+        type: string
+        default: "466003931136"
       unique_chip_id:
         description: "Optional 8-hex-digit platform seed (empty: secret UNIXNU_UNIQUE_CHIP_ID, else default 00000001)"
         type: string
@@ -164,14 +174,21 @@ jobs:
       - name: patch UniXNU-sheng for unixnu partition
         id: dualpatches
         env:
-          MACOS_PARTITION_GIB: ${{ inputs.macos_partition_gib }}
+          PARTITION_FIRST_LBA: ${{ inputs.partition_first_lba }}
+          PARTITION_LAST_LBA: ${{ inputs.partition_last_lba }}
+          PARTITION_BYTES: ${{ inputs.partition_bytes }}
           INPUT_DATA_GIB: ${{ inputs.data_size_gib }}
         run: |
-          if ! [[ "$MACOS_PARTITION_GIB" =~ ^[0-9]+$ ]] || [ "$MACOS_PARTITION_GIB" -lt 64 ]; then
-            echo "::error::macos_partition_gib must be an integer >= 64 GiB, got '$MACOS_PARTITION_GIB'" >&2
-            exit 1
-          fi
-          args=(device --partition-gib "$MACOS_PARTITION_GIB" \
+          for value in "$PARTITION_FIRST_LBA" "$PARTITION_LAST_LBA" "$PARTITION_BYTES"; do
+            if ! [[ "$value" =~ ^[0-9]+$ ]]; then
+              echo "::error::partition geometry values must be positive integers, got '$value'" >&2
+              exit 1
+            fi
+          done
+          args=(device \
+                --first-lba "$PARTITION_FIRST_LBA" \
+                --last-lba "$PARTITION_LAST_LBA" \
+                --partition-bytes "$PARTITION_BYTES" \
                 --report "$RUNNER_TEMP/unixnu-patch.json" \
                 --github-output "$GITHUB_OUTPUT")
           if [ -n "$INPUT_DATA_GIB" ]; then
@@ -283,7 +300,7 @@ jobs:
           path: |
             ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
             ${{ steps.refs.outputs.work_dir }}/runtime/inputs.json
-          key: ${{ steps.seed-key.outputs.key }}-${{ inputs.os }}-${{ steps.refs.outputs.effective_page }}-${{ steps.dualpatches.outputs.partition_gib }}gi-${{ steps.dualpatches.outputs.data_gib }}d
+          key: ${{ steps.seed-key.outputs.key }}-${{ inputs.os }}-${{ steps.refs.outputs.effective_page }}-${{ steps.dualpatches.outputs.partition_bytes }}b-${{ steps.dualpatches.outputs.data_gib }}d
 
       - name: prepare preserved Data seed
         if: steps.refs.outputs.uses_seed == 'true'
@@ -347,13 +364,13 @@ jobs:
         if: inputs.os == 'macos' && steps.refs.outputs.uses_seed == 'true'
         working-directory: device
         env:
-          PARTITION_GIB: ${{ steps.dualpatches.outputs.partition_gib }}
+          PARTITION_BYTES: ${{ steps.dualpatches.outputs.partition_bytes }}
         run: |
           set -euo pipefail
           python3 ../tools/make_unixnu_root.py \
             --unixnu ../UniXNU \
             --device . \
-            --partition-gib "$PARTITION_GIB" \
+            --partition-bytes "$PARTITION_BYTES" \
             --raw \
             --output ../unixnu-root.img
           python3 - <<'PY'
@@ -390,7 +407,7 @@ jobs:
           path: |
             ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
             ${{ steps.refs.outputs.work_dir }}/runtime/inputs.json
-          key: ${{ steps.seed-key.outputs.key }}-${{ inputs.os }}-${{ steps.refs.outputs.effective_page }}-${{ steps.dualpatches.outputs.partition_gib }}gi-${{ steps.dualpatches.outputs.data_gib }}d
+          key: ${{ steps.seed-key.outputs.key }}-${{ inputs.os }}-${{ steps.refs.outputs.effective_page }}-${{ steps.dualpatches.outputs.partition_bytes }}b-${{ steps.dualpatches.outputs.data_gib }}d
 
       - name: installation seed backup
         if: always() && steps.refs.outputs.uses_seed == 'true' && hashFiles(format('{0}/runtime/data.dbr', steps.refs.outputs.work_dir)) != ''

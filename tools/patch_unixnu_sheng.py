@@ -66,8 +66,46 @@ def compute_geometry(userdata: dict, partition_gib: int) -> dict:
         "unixnu_first_lba": start,
         "unixnu_last_lba": end,
         "unixnu_bytes": size_bytes,
+        "partition_bytes": size_bytes,
         "new_userdata_end_lba": start - 1,
         "new_userdata_bytes": (start - first) * sector,
+    }
+
+
+def explicit_geometry(userdata: dict, first_lba: int, last_lba: int,
+                      partition_bytes: int) -> dict:
+    """Use an existing GPT partition geometry read and verified on the device.
+
+    A sheng device can have a 512 GB UOM whose already-created ``linux``
+    partition does not end on a 1 MiB boundary.  The stock board default is
+    not authoritative for that device, so an explicitly backed-up layout is
+    accepted after checking its arithmetic and that it does not overlap the
+    existing Android userdata start.
+    """
+    try:
+        original_first = int(userdata["first_lba"])
+        original_last = int(userdata["last_lba"])
+        sector = int(userdata.get("lba_bytes", 4096))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise PatchError("board.toml [userdata] needs integer first_lba/last_lba/lba_bytes") from exc
+    if sector not in (512, 4096):
+        raise PatchError(f"unsupported lba_bytes {sector}")
+    if first_lba < original_first or last_lba < first_lba:
+        raise PatchError("explicit unixnu geometry overlaps the Android userdata start")
+    if partition_bytes != (last_lba - first_lba + 1) * sector:
+        raise PatchError("explicit partition bytes do not match its LBA range")
+    if partition_bytes < MIN_PARTITION_GIB * GIB:
+        raise PatchError(f"partition is smaller than {MIN_PARTITION_GIB} GiB")
+    return {
+        "old_userdata_first_lba": original_first,
+        "old_userdata_last_lba": original_last,
+        "lba_bytes": sector,
+        "unixnu_first_lba": first_lba,
+        "unixnu_last_lba": last_lba,
+        "unixnu_bytes": partition_bytes,
+        "partition_bytes": partition_bytes,
+        "new_userdata_end_lba": first_lba - 1,
+        "new_userdata_bytes": (first_lba - original_first) * sector,
     }
 
 
@@ -124,8 +162,10 @@ def patch_root_layout_text(text: str) -> str:
     )
 
 
-def apply_patch(device_dir: Path, partition_gib: int, data_gib: int | None = None,
-                *, output: dict | None = None) -> dict:
+def apply_patch(device_dir: Path, partition_gib: int | None = None,
+                data_gib: int | None = None, *, first_lba: int | None = None,
+                last_lba: int | None = None, partition_bytes: int | None = None,
+                output: dict | None = None) -> dict:
     device_dir = device_dir.resolve()
     board_path = device_dir / "board.toml"
     root_layout_path = device_dir / "drivers/ShengUfs/RootLayout.h"
@@ -135,36 +175,45 @@ def apply_patch(device_dir: Path, partition_gib: int, data_gib: int | None = Non
         raise PatchError(f"ShengUfs RootLayout.h not found at {root_layout_path}")
 
     try:
-        board = tomllib.loads(board_path.read_text())
+        board = tomllib.loads(board_path.read_text(encoding="utf-8"))
     except tomllib.TOMLDecodeError as exc:
         raise PatchError(f"cannot parse {board_path}: {exc}") from exc
     userdata = board.get("userdata")
     if not isinstance(userdata, dict):
         raise PatchError("board.toml has no [userdata] section")
 
-    geometry = compute_geometry(userdata, partition_gib)
+    if partition_gib is not None:
+        if any(value is not None for value in (first_lba, last_lba, partition_bytes)):
+            raise PatchError("use either --partition-gib or explicit GPT geometry, not both")
+        geometry = compute_geometry(userdata, partition_gib)
+    else:
+        if any(value is None for value in (first_lba, last_lba, partition_bytes)):
+            raise PatchError("explicit geometry requires --first-lba, --last-lba and --partition-bytes")
+        geometry = explicit_geometry(userdata, first_lba, last_lba, partition_bytes)
+    geometry_bytes = geometry["partition_bytes"]
     if data_gib is None:
-        data_gib = partition_gib - ROOT_RESERVE_GIB
+        data_gib = geometry_bytes // GIB - ROOT_RESERVE_GIB
     if not isinstance(data_gib, int) or isinstance(data_gib, bool):
         raise PatchError("data_gib must be an integer")
     if data_gib < MIN_DATA_GIB:
         raise PatchError(f"data_gib {data_gib} GiB is too small; need at least {MIN_DATA_GIB} GiB")
     if data_gib > 1024:
         raise PatchError("data_gib exceeds the supported maximum of 1024 GiB")
-    if partition_gib - data_gib < ROOT_RESERVE_GIB:
+    remaining_bytes = geometry_bytes - data_gib * GIB
+    if remaining_bytes < ROOT_RESERVE_GIB * GIB:
         raise PatchError(
-            f"partition {partition_gib} GiB with data_gib {data_gib} GiB leaves "
-            f"{partition_gib - data_gib} GiB, less than the {ROOT_RESERVE_GIB} GiB reserve "
+            f"partition {geometry_bytes} bytes with data_gib {data_gib} GiB leaves "
+            f"{remaining_bytes / GIB:.6f} GiB, less than the {ROOT_RESERVE_GIB} GiB reserve "
             "for root images, logs and headroom"
         )
 
     board_text = patch_board_text(
-        board_path.read_text(),
+        board_path.read_text(encoding="utf-8"),
         geometry["unixnu_first_lba"],
         geometry["unixnu_last_lba"],
         data_gib,
     )
-    root_text = patch_root_layout_text(root_layout_path.read_text())
+    root_text = patch_root_layout_text(root_layout_path.read_text(encoding="utf-8"))
 
     # Validate the patched TOML before writing either file.
     try:
@@ -186,13 +235,14 @@ def apply_patch(device_dir: Path, partition_gib: int, data_gib: int | None = Non
     # Check GitHub output format early too.
     report = {
         "device_dir": str(device_dir),
-        "partition_gib": partition_gib,
+        "partition_gib": partition_gib if partition_gib is not None else geometry_bytes / GIB,
+        "partition_bytes": geometry_bytes,
         "data_gib": data_gib,
         **geometry,
     }
 
-    root_layout_path.write_text(root_text)
-    board_path.write_text(board_text)
+    root_layout_path.write_text(root_text, encoding="utf-8")
+    board_path.write_text(board_text, encoding="utf-8")
 
     if output is not None:
         output.append(report)
@@ -202,34 +252,48 @@ def apply_patch(device_dir: Path, partition_gib: int, data_gib: int | None = Non
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("device", type=Path, help="fresh UniXNU-sheng checkout")
-    ap.add_argument("--partition-gib", type=int, required=True, help="new unixnu GPT partition size in GiB")
+    ap.add_argument("--partition-gib", type=int,
+                    help="new unixnu GPT partition size in GiB (tail split mode)")
+    ap.add_argument("--first-lba", type=int, help="existing partition first LBA from the verified GPT")
+    ap.add_argument("--last-lba", type=int, help="existing partition last LBA from the verified GPT")
+    ap.add_argument("--partition-bytes", type=int, help="existing partition byte size from the verified GPT")
     ap.add_argument("--data-gib", type=int, default=None,
                     help=f"Data seed size in GiB (default: partition - {ROOT_RESERVE_GIB})")
     ap.add_argument("--report", type=Path, help="write patch report JSON here")
     ap.add_argument("--github-output", type=Path, help="append key=value workflow outputs to this file")
     args = ap.parse_args(argv)
 
+    explicit = any(value is not None for value in (args.first_lba, args.last_lba, args.partition_bytes))
+    if args.partition_gib is None and not explicit:
+        ap.error("--partition-gib or all explicit GPT geometry options are required")
+    if args.partition_gib is not None and explicit:
+        ap.error("use either --partition-gib or explicit GPT geometry options, not both")
     try:
-        report = apply_patch(args.device, args.partition_gib, args.data_gib)
+        report = apply_patch(
+            args.device, args.partition_gib, args.data_gib,
+            first_lba=args.first_lba, last_lba=args.last_lba,
+            partition_bytes=args.partition_bytes,
+        )
     except (PatchError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
     if args.report:
         args.report.parent.mkdir(parents=True, exist_ok=True)
-        args.report.write_text(json.dumps(report, indent=2) + "\n")
+        args.report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     if args.github_output:
         args.github_output.parent.mkdir(parents=True, exist_ok=True)
         with args.github_output.open("a") as out:
             for key in (
                 "partition_gib", "data_gib", "unixnu_first_lba", "unixnu_last_lba",
-                "unixnu_bytes", "new_userdata_end_lba", "new_userdata_bytes",
+                "unixnu_bytes", "partition_bytes", "new_userdata_end_lba",
+                "new_userdata_bytes",
             ):
                 out.write(f"{key}={report[key]}\n")
     print(
         f"patched {report['device_dir']}: unixnu LBA "
         f"{report['unixnu_first_lba']}..{report['unixnu_last_lba']} "
-        f"({report['partition_gib']} GiB), data_gib={report['data_gib']}, "
+        f"({report['unixnu_bytes']} bytes, {report['partition_gib']} GiB), data_gib={report['data_gib']}, "
         f"remaining userdata {report['new_userdata_bytes'] / GIB:.3f} GiB"
     )
     return 0

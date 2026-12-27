@@ -155,12 +155,23 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--os", default="macos-27", help="OS profile passed to unixnu build userdata (default: macos-27)")
     parser.add_argument("--ipsw", help="IPSW path or https URL (default: board/profile IPSW URL)")
     parser.add_argument("--partition-gib", type=int, help="unixnu GPT partition size in GiB (minimum 64, default 128); output is a full-partition Android sparse image of exactly this logical size")
+    parser.add_argument("--partition-bytes", type=int, help="exact existing unixnu GPT partition byte size; overrides --partition-gib")
     parser.add_argument("--raw", action="store_true", help="write the raw root image (~16-17 GiB) instead of the full-partition Android sparse image")
     parser.add_argument("--output", type=Path, default=Path("unixnu-root.img"), help="output image path (default: ./unixnu-root.img)")
     parser.add_argument("--vroot-dir", type=Path, help="directory for generated .vroot tables (default: under UniXNU/out)")
     args = parser.parse_args(argv)
-    partition_gib = args.partition_gib if args.partition_gib is not None else DEFAULT_PARTITION_GIB
-    partition = partition_bytes(partition_gib)
+    if args.partition_bytes is not None and args.partition_gib is not None:
+        raise SystemExit("use either --partition-bytes or --partition-gib, not both")
+    if args.partition_bytes is not None:
+        partition = args.partition_bytes
+        if partition % BLOCK:
+            raise SystemExit("--partition-bytes must be a multiple of 4096")
+        if partition < (MIN_PARTITION_GIB << 30):
+            raise SystemExit(f"--partition-bytes must be at least {MIN_PARTITION_GIB} GiB")
+        partition_gib = partition / (1 << 30)
+    else:
+        partition_gib = args.partition_gib if args.partition_gib is not None else DEFAULT_PARTITION_GIB
+        partition = partition_bytes(partition_gib)
 
     if sys.version_info < (3, 11):
         raise SystemExit("Python 3.11 or newer is required")
@@ -251,7 +262,7 @@ def main(argv: list[str] | None = None) -> int:
     if root_image.stat().st_size > partition:
         raise SystemExit(
             f"root image ({root_image.stat().st_size} bytes) is larger than "
-            f"the requested {partition_gib} GiB partition"
+            f"the requested {partition} byte partition ({partition_gib} GiB)"
         )
     if args.raw:
         shutil.move(str(root_image), str(output))
@@ -260,7 +271,7 @@ def main(argv: list[str] | None = None) -> int:
         helper = device / "scripts" / "make-userdata-full.py"
         if not helper.is_file():
             raise SystemExit(f"UniXNU-sheng checkout lacks {helper}")
-        print(f"writing full-partition Android sparse image ({partition_gib} GiB logical)...", flush=True)
+        print(f"writing full-partition Android sparse image ({partition} bytes, {partition_gib} GiB logical)...", flush=True)
         subprocess.run(
             [sys.executable, str(helper), "--raw", str(root_image), str(partition), str(output)],
             check=True,
