@@ -82,7 +82,10 @@ concurrency:
 
 jobs:
   package:
-    runs-on: macos-26
+    # GitHub's arm64 macOS pool is currently capacity-constrained. The Intel
+    # macOS 26 image is immediately available and provides Xcode 26.6 as well;
+    # all target binaries here are cross-compiled for arm64/arm64e.
+    runs-on: macos-26-intel
     timeout-minutes: 360
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
